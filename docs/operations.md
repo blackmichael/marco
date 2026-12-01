@@ -122,6 +122,7 @@ console's Settings page shows each one's value and where it came from.
 | `--via-max-records` | `MARCO_VIA_MAX_RECORDS` | 1000 | The most of a subscriber's newest records a `via` reads, whichever call or side names it ([What a via reads](query-api.md#what-a-via-reads)). An empty answer from a read this stopped says it's truncated. |
 | `--relationships FILE` | `MARCO_RELATIONSHIPS` | follow, block, block_by_list | `[[relationship]]` tables: what `Relationships` answers when a request names no `rels`, and what counts as a block in `BlockPairs` ([Relationships](relations.md#relationships)). Without it, the default less any entry whose relations the snapshot doesn't have. A config naming a relation the snapshot lacks stops the start. |
 | `--edges-among-max-actors` | `MARCO_EDGES_AMONG_MAX_ACTORS` | 10000 | The most actors an `EdgesAmong` request takes ([Query API](query-api.md#edgesamong)). |
+| `--compress-min-bytes` | `MARCO_COMPRESS_MIN_BYTES` | 16384 | Answers this many bytes or more are compressed when the caller accepts gzip or zstd; smaller ones go as they are. Compressing a small answer costs more CPU than the rest of the read. |
 | `--trace-ratio` | `MARCO_TRACE_RATIO` | 0 | The share of ops that get a span, 0 to 1. |
 | `--otlp URL` | `MARCO_OTLP` | | An OTLP/HTTP collector's base URL for spans. |
 | `--ui-dir` | `MARCO_UI_DIR` | the embedded build | A built console and docs (`ui/dist`) to serve instead of the ones built into the binary. |

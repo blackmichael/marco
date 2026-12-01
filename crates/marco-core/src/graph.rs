@@ -521,6 +521,71 @@ impl Graph {
         self.live_dids.get((id - self.base_n) as usize).map(|k| k.to_did())
     }
 
+    /// [`Graph::did_of`] appended to `out`; false, `out` untouched, when
+    /// there's none.
+    pub fn write_did(&self, id: u32, out: &mut Vec<u8>) -> bool {
+        if id < self.base_n {
+            let Some(d) = self.base_dir().and_then(|d| d.get(id)) else { return false };
+            match d {
+                DidAt::Plc(v) => out.extend_from_slice(&crate::did::unpack_plc_bytes(v)),
+                DidAt::Other(s) => out.extend_from_slice(s.as_bytes()),
+            }
+            return true;
+        }
+        match self.live_dids.get((id - self.base_n) as usize) {
+            Some(k) => {
+                out.extend_from_slice(k.to_did().as_bytes());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// [`Graph::uri`] appended to `out`; false, `out` untouched, when
+    /// there's none.
+    pub fn write_uri(&self, rel: RelId, actor: u32, key: u64, out: &mut Vec<u8>) -> bool {
+        if self.rels.is_list(rel) {
+            return match self.uri(rel, actor, key) {
+                Some(u) => {
+                    out.extend_from_slice(u.as_bytes());
+                    true
+                }
+                None => false,
+            };
+        }
+        let at = out.len();
+        out.extend_from_slice(b"at://");
+        if !self.write_did(actor, out) {
+            out.truncate(at);
+            return false;
+        }
+        out.push(b'/');
+        out.extend_from_slice(self.rels.get(rel).collection.as_bytes());
+        out.push(b'/');
+        if is_tid(key) {
+            use std::io::Write;
+            let _ = write!(out, "{}", vlatproto::tid::Tid(key));
+            return true;
+        }
+        let side = self.state[rel as usize].side.get(&(actor, key)).map(|s| s.as_bytes());
+        match side.or_else(|| self.base_side(rel, actor)?.get(actor, key).map(str::as_bytes)) {
+            Some(s) => {
+                out.extend_from_slice(s);
+                true
+            }
+            None => {
+                out.truncate(at);
+                false
+            }
+        }
+    }
+
+    /// The op histograms reads record into, for a caller that answers an
+    /// API op from the id-level reads.
+    pub fn obs(&self) -> &obs::Metrics {
+        &self.obs
+    }
+
     // ------------------------------------------------------------ statuses
 
     fn base_status(&self, id: u32) -> Option<Status> {

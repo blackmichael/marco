@@ -101,11 +101,18 @@ pub struct Config {
     /// [`marco_core::relationship::DEFAULT_CONFIG`] less what the snapshot
     /// has no relations for.
     pub relationships: Option<String>,
+    /// Answers this big or bigger are compressed when the caller accepts it
+    /// (`--compress-min-bytes`).
+    pub compress_min_bytes: usize,
 }
 
 /// Distinct pages failing on the device within the storm window that take
 /// `/readyz` down.
 pub const STORM_PAGES: usize = 64;
+
+/// Answers this big or bigger are compressed by default, when the caller
+/// accepts it.
+pub const COMPRESS_MIN_BYTES: usize = 16 << 10;
 
 /// Memory a store budget must leave the cache beyond the pinned tier.
 pub const MIN_CACHE: u64 = 2 << 30;
@@ -139,6 +146,7 @@ impl Config {
             background: marco_core::store::io::Rate::default(),
             via_max_records: marco_core::graph::VIA_MAX_RECORDS,
             relationships: None,
+            compress_min_bytes: COMPRESS_MIN_BYTES,
         }
     }
 }

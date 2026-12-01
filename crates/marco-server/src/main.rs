@@ -165,6 +165,10 @@ struct Serve {
     /// snapshot has no relations for.
     #[arg(long, env = "MARCO_RELATIONSHIPS")]
     relationships: Option<PathBuf>,
+    /// Answers this many bytes or more are compressed when the caller accepts gzip or zstd;
+    /// smaller ones go as they are (gzip costs more CPU than the rest of a small read).
+    #[arg(long, env = "MARCO_COMPRESS_MIN_BYTES", default_value_t = marco_server::app::COMPRESS_MIN_BYTES)]
+    compress_min_bytes: usize,
     /// The most actors one EdgesAmong request takes.
     #[arg(long, env = "MARCO_EDGES_AMONG_MAX_ACTORS", default_value_t = marco_server::graph_svc::EDGES_AMONG_MAX)]
     edges_among_max_actors: usize,
@@ -239,6 +243,7 @@ fn flags(m: &ArgMatches, s: &Serve) -> Vec<FlagInfo> {
         ("via_max_records", s.via_max_records.to_string()),
         ("relationships", opt(&s.relationships)),
         ("edges_among_max_actors", s.edges_among_max_actors.to_string()),
+        ("compress_min_bytes", s.compress_min_bytes.to_string()),
         ("jetstream", s.jetstream.clone().unwrap_or_else(|| "—".into())),
         ("jetstream_v2", s.jetstream_v2.clone().unwrap_or_else(|| "—".into())),
         ("firehose", s.firehose.clone().unwrap_or_else(|| "—".into())),
@@ -345,7 +350,12 @@ fn main() -> Result<()> {
             }
             let _otel = match &s.otlp {
                 Some(url) => Some(marco_ops::init_tracing(url, "marco")?),
-                None => None,
+                None => {
+                    // with no subscriber at all, every span in hyper and h2 also checks the log
+                    // crate's (tracing's `log` feature): 2% of a read's CPU
+                    let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());
+                    None
+                }
             };
             marco_ops::set_trace_ratio(s.trace_ratio);
             if s.segment_interval <= 0.0 || s.checkpoint_age <= 0.0 {
@@ -408,6 +418,7 @@ fn main() -> Result<()> {
                     .map(|p| std::fs::read_to_string(p).with_context(|| format!("--relationships {}", p.display())))
                     .transpose()?,
                 edges_among_max: s.edges_among_max_actors,
+                compress_min_bytes: s.compress_min_bytes,
                 memory_limit,
                 ..Config::new(s.snapshot.clone())
             };

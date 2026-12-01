@@ -331,7 +331,7 @@ async fn run_with<T: Send + 'static>(
             observe(rpc, 0, 0);
             Ok(t)
         }
-        Err(m) => on_pool(app, ctx, rpc, job, Some(m), f).await,
+        Err(m) => on_pool(app, ctx.time_remaining(), rpc, job, Some(m), f).await,
     }
 }
 
@@ -343,12 +343,14 @@ pub async fn run_on_pool<T: Send + 'static>(
     rpc: &'static str,
     f: impl Fn(&Graph, &ReadCx<'_>) -> R<T> + Send + 'static,
 ) -> Result<T, ConnectError> {
-    on_pool(app, ctx, rpc, false, None, f).await
+    on_pool(app, ctx.time_remaining(), rpc, false, None, f).await
 }
 
-async fn on_pool<T: Send + 'static>(
+/// The passes after a first that missed (`first`), on the miss pool.
+/// `remaining` is the request's time left before its deadline.
+pub(crate) async fn on_pool<T: Send + 'static>(
     app: &Arc<App>,
-    ctx: &RequestContext,
+    remaining: Option<std::time::Duration>,
     rpc: &'static str,
     job: bool,
     first: Option<marco_core::read::Misses>,
@@ -361,7 +363,7 @@ async fn on_pool<T: Send + 'static>(
             return Err(storage_error(StorageError::TooBig { pages: m.needed(), limit }));
         }
     }
-    let wait = ctx.time_remaining().map_or(BUSY_WAIT, |r| r.min(BUSY_WAIT));
+    let wait = remaining.map_or(BUSY_WAIT, |r| r.min(BUSY_WAIT));
     let a = app.clone();
     let r = app
         .miss_pool
@@ -384,9 +386,17 @@ async fn on_pool<T: Send + 'static>(
     }
 }
 
-fn observe(rpc: &str, rounds: u32, pages: u64) {
-    crate::metrics::REQUEST_ROUNDS.with_label_values(&[rpc]).observe(rounds as f64);
-    crate::metrics::REQUEST_PAGES.with_label_values(&[rpc]).observe(pages as f64);
+pub(crate) fn observe(rpc: &str, rounds: u32, pages: u64) {
+    match crate::metrics::rpc(rpc) {
+        Some(h) => {
+            h.rounds.observe(rounds as f64);
+            h.pages.observe(pages as f64);
+        }
+        None => {
+            crate::metrics::REQUEST_ROUNDS.with_label_values(&[rpc]).observe(rounds as f64);
+            crate::metrics::REQUEST_PAGES.with_label_values(&[rpc]).observe(pages as f64);
+        }
+    }
 }
 
 /// Has, its relation resolved: what the handler and the tests run.

@@ -1,48 +1,247 @@
 //! The server's own metrics, beside marco-core's op histograms: wire time
 //! and errors per RPC, build info, the store's budget and reads.
 
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::Response;
 use prometheus::{
-    exponential_buckets, register_histogram, register_histogram_vec, register_int_counter, register_int_counter_vec,
-    register_int_gauge, register_int_gauge_vec, Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec,
+    exponential_buckets, register_histogram, register_int_counter, register_int_counter_vec, register_int_gauge,
+    register_int_gauge_vec, Histogram, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
 };
 
-pub static RPC_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register_histogram_vec!(
+pub static RPC_SECONDS: LazyLock<ShardedVec> = LazyLock::new(|| {
+    ShardedVec::register(
         "marco_rpc_seconds",
         "RPC time in the server, request decoded to response encoded, by method and path: fast (served on its \
          worker, nothing missing) or pool (moved to the miss pool)",
         &["rpc", "path"],
-        exponential_buckets(1e-6, 2.0, 24).unwrap()
+        exponential_buckets(1e-6, 2.0, 24).unwrap(),
     )
-    .unwrap()
 });
 
-pub static REQUEST_PAGES: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register_histogram_vec!(
+pub static REQUEST_PAGES: LazyLock<ShardedVec> = LazyLock::new(|| {
+    ShardedVec::register(
         "marco_store_request_pages",
         "Pages a request read from disk (or waited on another's read of), by method",
         &["rpc"],
-        vec![0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 4096.0, 16384.0]
+        vec![0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 4096.0, 16384.0],
     )
-    .unwrap()
 });
 
-pub static REQUEST_ROUNDS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register_histogram_vec!(
+pub static REQUEST_ROUNDS: LazyLock<ShardedVec> = LazyLock::new(|| {
+    ShardedVec::register(
         "marco_store_request_rounds",
         "Fetch rounds a request waited on disk for, by method",
         &["rpc"],
-        vec![0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 16.0, 32.0]
+        vec![0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 16.0, 32.0],
     )
-    .unwrap()
 });
+
+/// One RPC's histograms and error counter, resolved once.
+pub struct Rpc {
+    pub name: &'static str,
+    pub fast: Arc<ShardedHist>,
+    pub pool: Arc<ShardedHist>,
+    pub pages: Arc<ShardedHist>,
+    pub rounds: Arc<ShardedHist>,
+}
+
+impl Rpc {
+    fn new(name: &'static str) -> Rpc {
+        Rpc {
+            name,
+            fast: RPC_SECONDS.with_label_values(&[name, "fast"]),
+            pool: RPC_SECONDS.with_label_values(&[name, "pool"]),
+            pages: REQUEST_PAGES.with_label_values(&[name]),
+            rounds: REQUEST_ROUNDS.with_label_values(&[name]),
+        }
+    }
+
+    pub fn seconds(&self, path: &str) -> &ShardedHist {
+        if path == "pool" {
+            &self.pool
+        } else {
+            &self.fast
+        }
+    }
+
+    pub fn error(&self, status: &str) {
+        RPC_ERRORS.with_label_values(&[self.name, status]).inc();
+    }
+}
+
+/// Graph's methods, whose handles every request finds without a lock.
+pub const GRAPH_RPCS: [&str; 11] = [
+    "Graph/Has",
+    "Graph/Relationships",
+    "Graph/BlockPairs",
+    "Graph/ListOut",
+    "Graph/ListIn",
+    "Graph/Counts",
+    "Graph/Intersect",
+    "Graph/Filter",
+    "Graph/EdgesAmong",
+    "Graph/Write",
+    "Graph/WriteBatch",
+];
+
+static RPCS: LazyLock<rustc_hash::FxHashMap<&'static str, Rpc>> =
+    LazyLock::new(|| GRAPH_RPCS.iter().map(|&n| (n, Rpc::new(n))).collect());
+
+/// A Graph method's handles; None for any other name.
+pub fn rpc(name: &str) -> Option<&'static Rpc> {
+    RPCS.get(name)
+}
+
+const SHARDS: usize = 64;
+const MAX_BUCKETS: usize = 24;
+
+static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static SLOT: usize = NEXT_SLOT.fetch_add(1, Relaxed) % SHARDS;
+}
+
+#[repr(align(128))]
+struct Shard {
+    count: AtomicU64,
+    /// An f64's bits.
+    sum: AtomicU64,
+    buckets: [AtomicU64; MAX_BUCKETS],
+}
+
+/// A histogram each thread adds to its own shard of, so threads serving
+/// requests never share its cache lines; a scrape sums the shards.
+pub struct ShardedHist {
+    bounds: Arc<[f64]>,
+    shards: Box<[Shard]>,
+}
+
+impl ShardedHist {
+    fn new(bounds: Arc<[f64]>) -> ShardedHist {
+        assert!(bounds.len() <= MAX_BUCKETS);
+        let shards = (0..SHARDS)
+            .map(|_| Shard {
+                count: AtomicU64::new(0),
+                sum: AtomicU64::new(0f64.to_bits()),
+                buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            })
+            .collect();
+        ShardedHist { bounds, shards }
+    }
+
+    #[inline]
+    pub fn observe(&self, v: f64) {
+        let s = &self.shards[SLOT.with(|s| *s)];
+        s.count.fetch_add(1, Relaxed);
+        // threads share a slot only past 64 of them, so this rarely loops
+        let mut old = s.sum.load(Relaxed);
+        loop {
+            let new = (f64::from_bits(old) + v).to_bits();
+            match s.sum.compare_exchange_weak(old, new, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(x) => old = x,
+            }
+        }
+        if let Some(i) = self.bounds.iter().position(|b| v <= *b) {
+            s.buckets[i].fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn get_sample_count(&self) -> u64 {
+        self.shards.iter().map(|s| s.count.load(Relaxed)).sum()
+    }
+
+    pub fn get_sample_sum(&self) -> f64 {
+        self.shards.iter().map(|s| f64::from_bits(s.sum.load(Relaxed))).sum()
+    }
+
+    fn proto(&self) -> prometheus::proto::Histogram {
+        let mut h = prometheus::proto::Histogram::default();
+        let mut cum = 0;
+        let mut bs = Vec::with_capacity(self.bounds.len());
+        for (i, &ub) in self.bounds.iter().enumerate() {
+            cum += self.shards.iter().map(|s| s.buckets[i].load(Relaxed)).sum::<u64>();
+            let mut b = prometheus::proto::Bucket::default();
+            b.set_cumulative_count(cum);
+            b.set_upper_bound(ub);
+            bs.push(b);
+        }
+        h.set_bucket(bs);
+        // observations land between the loads: a count read on its own could
+        // fall below the buckets, and +Inf has to hold every one of them
+        h.set_sample_count(self.get_sample_count().max(cum));
+        h.set_sample_sum(self.get_sample_sum());
+        h
+    }
+}
+
+/// A family of [`ShardedHist`]s by label values, in the default registry:
+/// what a `HistogramVec` scrapes as, without its shared atomics.
+pub struct ShardedVec {
+    inner: Arc<VecInner>,
+}
+
+struct VecInner {
+    desc: prometheus::core::Desc,
+    labels: Vec<&'static str>,
+    bounds: Arc<[f64]>,
+    hists: std::sync::RwLock<std::collections::BTreeMap<Vec<String>, Arc<ShardedHist>>>,
+}
+
+impl ShardedVec {
+    fn register(name: &str, help: &str, labels: &[&'static str], bounds: Vec<f64>) -> ShardedVec {
+        let desc = prometheus::core::Desc::new(
+            name.into(),
+            help.into(),
+            labels.iter().map(|l| l.to_string()).collect(),
+            Default::default(),
+        )
+        .unwrap();
+        let inner =
+            Arc::new(VecInner { desc, labels: labels.to_vec(), bounds: bounds.into(), hists: Default::default() });
+        prometheus::register(Box::new(Collect(inner.clone()))).unwrap();
+        ShardedVec { inner }
+    }
+
+    pub fn with_label_values(&self, vals: &[&str]) -> Arc<ShardedHist> {
+        assert_eq!(vals.len(), self.inner.labels.len());
+        let key: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
+        if let Some(h) = self.inner.hists.read().unwrap().get(&key) {
+            return h.clone();
+        }
+        let mut m = self.inner.hists.write().unwrap();
+        m.entry(key).or_insert_with(|| Arc::new(ShardedHist::new(self.inner.bounds.clone()))).clone()
+    }
+}
+
+struct Collect(Arc<VecInner>);
+
+impl prometheus::core::Collector for Collect {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        vec![&self.0.desc]
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let mut f = prometheus::proto::MetricFamily::default();
+        f.set_name(self.0.desc.fq_name.clone());
+        f.set_help(self.0.desc.help.clone());
+        f.set_field_type(prometheus::proto::MetricType::HISTOGRAM);
+        for (vals, h) in self.0.hists.read().unwrap().iter() {
+            let mut pairs: Vec<(&str, &str)> =
+                self.0.labels.iter().copied().zip(vals.iter().map(String::as_str)).collect();
+            pairs.sort();
+            let mut m = metric(&pairs);
+            m.set_histogram(h.proto());
+            f.mut_metric().push(m);
+        }
+        vec![f]
+    }
+}
 
 pub static POOL_BUSY: LazyLock<IntGauge> =
     LazyLock::new(|| register_int_gauge!("marco_store_miss_pool_busy", "Requests on the miss pool's threads").unwrap());
@@ -213,6 +412,7 @@ pub fn init(version: &str, commit: &str) {
     LazyLock::force(&POOL_WAIT);
     LazyLock::force(&BUSY);
     LazyLock::force(&RPC_ERRORS);
+    LazyLock::force(&RPCS);
     // every series at 0 from the start, so a rate over it never misses its first cut
     for rpc in ["Graph/Relationships", "Graph/BlockPairs", "Graph/Filter"] {
         for reason in ["cap", "deletes"] {
@@ -254,12 +454,21 @@ pub async fn time_rpcs(req: Request, next: Next) -> Response {
             (res, PATH.with(|p| p.get()))
         })
         .await;
-    RPC_SECONDS.with_label_values(&[&rpc, path]).observe(t.elapsed().as_secs_f64());
-    let grpc_err = res.headers().get("grpc-status").is_some_and(|v| v != "0");
-    if !res.status().is_success() || grpc_err {
-        RPC_ERRORS.with_label_values(&[&rpc, res.status().as_str()]).inc();
+    let secs = t.elapsed().as_secs_f64();
+    match self::rpc(&rpc) {
+        Some(h) => h.seconds(path).observe(secs),
+        None => RPC_SECONDS.with_label_values(&[&rpc, path]).observe(secs),
+    }
+    if let Some(status) = failed(&res) {
+        RPC_ERRORS.with_label_values(&[&rpc, status.as_str()]).inc();
     }
     res
+}
+
+/// A response's HTTP status when it's an RPC's failure.
+pub fn failed<B>(res: &http::Response<B>) -> Option<http::StatusCode> {
+    let grpc_err = res.headers().get("grpc-status").is_some_and(|v| v != "0");
+    (!res.status().is_success() || grpc_err).then(|| res.status())
 }
 
 /// Where the store's budget is, by part, in bytes: the numbers behind
@@ -589,5 +798,42 @@ impl prometheus::core::Collector for StoreMetrics {
         }
         out.push(f);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scrapes taken while threads observe are histograms still: buckets
+    /// never fall, and the count (+Inf) holds the top bucket.
+    #[test]
+    fn a_scrape_under_load_is_monotone() {
+        let h = Arc::new(ShardedHist::new(exponential_buckets(1e-6, 2.0, 24).unwrap().into()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let (h, stop) = (h.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut i = t as u64;
+                    while !stop.load(Relaxed) {
+                        i = i.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        h.observe((i >> 40) as f64 * 1e-9);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..2000 {
+            let p = h.proto();
+            let b = p.get_bucket();
+            assert!(b.windows(2).all(|w| w[0].cumulative_count() <= w[1].cumulative_count()), "{b:?}");
+            let top = b.last().unwrap().cumulative_count();
+            assert!(p.get_sample_count() >= top, "+Inf {} under the top bucket {top}", p.get_sample_count());
+        }
+        stop.store(true, Relaxed);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(h.get_sample_count() > 0);
     }
 }

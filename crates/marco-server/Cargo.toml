@@ -34,6 +34,7 @@ futures = { workspace = true }
 http = { workspace = true }
 libc = { workspace = true }
 prometheus = { workspace = true, features = ["process"] }
+rustc-hash = { workspace = true }
 rust-embed = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -43,8 +44,13 @@ tracing = { workspace = true }
 vlatproto = { workspace = true }
 xxhash-rust = { workspace = true }
 bytes = "1"
+http-body = "1"
+http-body-util = "0.1"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [dev-dependencies]
+flate2 = "1"
 reqwest = { workspace = true }
 marco-proto = { workspace = true, features = ["client"] }
 tempfile = { workspace = true }
+proptest = { version = "1", default-features = false, features = ["std"] }

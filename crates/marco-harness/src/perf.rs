@@ -847,6 +847,16 @@ pub struct Raw {
     send: hyper::client::conn::http2::SendRequest<http_body_util::Full<bytes::Bytes>>,
     authority: String,
     bodies: Arc<BTreeMap<Shape, (&'static str, Vec<bytes::Bytes>)>>,
+    wire: RawWire,
+}
+
+/// How the lean client frames its calls.
+#[derive(Clone, Default)]
+pub struct RawWire {
+    /// gRPC's framing in place of Connect's.
+    pub grpc: bool,
+    /// The encodings it accepts for answers (accept-encoding, or grpc-accept-encoding).
+    pub accept: Option<String>,
 }
 
 pub fn raw_bodies(inp: &Inputs, mixes: &[Mix]) -> BTreeMap<Shape, (&'static str, Vec<bytes::Bytes>)> {
@@ -864,14 +874,18 @@ pub fn raw_bodies(inp: &Inputs, mixes: &[Mix]) -> BTreeMap<Shape, (&'static str,
 }
 
 impl Raw {
-    async fn connect(addr: &str, bodies: Arc<BTreeMap<Shape, (&'static str, Vec<bytes::Bytes>)>>) -> Result<Raw> {
+    async fn connect(
+        addr: &str,
+        bodies: Arc<BTreeMap<Shape, (&'static str, Vec<bytes::Bytes>)>>,
+        wire: RawWire,
+    ) -> Result<Raw> {
         let tcp = tokio::net::TcpStream::connect(addr).await.with_context(|| format!("connect {addr}"))?;
         tcp.set_nodelay(true)?;
         let (send, conn) = hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
             .handshake(hyper_util::rt::TokioIo::new(tcp))
             .await?;
         tokio::spawn(conn);
-        Ok(Raw { send, authority: addr.to_string(), bodies })
+        Ok(Raw { send, authority: addr.to_string(), bodies, wire })
     }
 }
 
@@ -879,17 +893,37 @@ impl Caller for Raw {
     async fn call(&self, _: &Inputs, s: Shape, i: usize) -> Result<usize, String> {
         use http_body_util::BodyExt;
         let (path, bodies) = self.bodies.get(&s).ok_or("no body for the shape")?;
-        let req = http::Request::post(format!("http://{}{path}", self.authority))
-            .header(http::header::CONTENT_TYPE, "application/proto")
-            .header("connect-protocol-version", "1")
-            .body(http_body_util::Full::new(bodies[i % bodies.len()].clone()))
-            .map_err(|e| e.to_string())?;
+        let msg = bodies[i % bodies.len()].clone();
+        let mut req = http::Request::post(format!("http://{}{path}", self.authority));
+        let body = if self.wire.grpc {
+            req = req.header(http::header::CONTENT_TYPE, "application/grpc").header("te", "trailers");
+            if let Some(a) = &self.wire.accept {
+                req = req.header("grpc-accept-encoding", a.as_str());
+            }
+            let mut b = bytes::BytesMut::with_capacity(5 + msg.len());
+            b.extend_from_slice(&[0]);
+            b.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+            b.extend_from_slice(&msg);
+            b.freeze()
+        } else {
+            req = req.header(http::header::CONTENT_TYPE, "application/proto").header("connect-protocol-version", "1");
+            if let Some(a) = &self.wire.accept {
+                req = req.header(http::header::ACCEPT_ENCODING, a.as_str());
+            }
+            msg
+        };
+        let req = req.body(http_body_util::Full::new(body)).map_err(|e| e.to_string())?;
         let mut send = self.send.clone();
         let res = send.send_request(req).await.map_err(|e| e.to_string())?;
         let status = res.status();
-        let body = res.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
+        let collected = res.into_body().collect().await.map_err(|e| e.to_string())?;
+        let grpc = collected.trailers().and_then(|t| t.get("grpc-status")).map(|v| v.as_bytes().to_vec());
+        let body = collected.to_bytes();
         if !status.is_success() {
             return Err(format!("{status}: {}", String::from_utf8_lossy(&body)));
+        }
+        if self.wire.grpc && grpc.as_deref() != Some(b"0") {
+            return Err(format!("grpc-status {:?}", grpc.map(|g| String::from_utf8_lossy(&g).into_owned())));
         }
         Ok(body.len())
     }
@@ -1471,6 +1505,13 @@ pub struct Args {
     /// instead of the generated one, so the client box costs less per request than the server.
     #[arg(long)]
     pub raw: bool,
+    /// The lean client calls in gRPC's framing (application/grpc) instead of Connect's.
+    #[arg(long, requires = "raw")]
+    pub grpc: bool,
+    /// The lean client accepts answers in these encodings ("gzip"): accept-encoding, or
+    /// grpc-accept-encoding with --grpc.
+    #[arg(long, requires = "raw")]
+    pub accept_encoding: Option<String>,
     /// Open loop: the most requests in flight before the sender waits (and counts them late).
     #[arg(long, default_value_t = 50_000)]
     pub max_inflight: usize,
@@ -1639,9 +1680,10 @@ pub fn run(a: Args) -> Result<()> {
                 if a.raw {
                     let addr = url.trim_start_matches("http://").trim_end_matches('/');
                     let bodies = Arc::new(raw_bodies(&inp, &mixes));
+                    let wire = RawWire { grpc: a.grpc, accept: a.accept_encoding.clone() };
                     let mut clients = Vec::new();
                     for _ in 0..a.conns {
-                        clients.push(Raw::connect(addr, bodies.clone()).await?);
+                        clients.push(Raw::connect(addr, bodies.clone(), wire.clone()).await?);
                     }
                     drive(&a, Arc::new(clients), inp, &mixes, warm, secs, &ctx, &meta, &mut steps, writer).await
                 } else {

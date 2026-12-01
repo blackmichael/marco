@@ -77,14 +77,20 @@ pub fn pack_plc(did: &str) -> Option<u128> {
     Some(v)
 }
 
-pub fn unpack_plc(mut v: u128) -> String {
+pub fn unpack_plc(v: u128) -> String {
+    String::from_utf8(unpack_plc_bytes(v).to_vec()).unwrap()
+}
+
+/// [`unpack_plc`] without the allocation.
+#[inline]
+pub fn unpack_plc_bytes(mut v: u128) -> [u8; PLC_LEN] {
     let mut buf = [0u8; PLC_LEN];
     buf[..PLC_PREFIX.len()].copy_from_slice(PLC_PREFIX.as_bytes());
     for i in (PLC_PREFIX.len()..PLC_LEN).rev() {
         buf[i] = ALPHABET[(v & 31) as usize];
         v >>= 5;
     }
-    String::from_utf8(buf.to_vec()).unwrap()
+    buf
 }
 
 #[inline]

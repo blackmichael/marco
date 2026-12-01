@@ -9,6 +9,7 @@ pub mod admin_svc;
 pub mod app;
 pub mod auth;
 pub mod export;
+pub mod fast;
 pub mod graph_svc;
 pub mod ingest;
 pub mod liststats;
@@ -43,7 +44,8 @@ fn connect(app: &Arc<App>, admin: bool) -> axum::Router {
     if admin {
         r = Arc::new(admin_svc::AdminApi(app.clone())).register(r);
     }
-    let svc = r.into_axum_service();
+    let policy = connectrpc::CompressionPolicy::default().with_min_size(app.cfg.compress_min_bytes);
+    let svc = connectrpc::ConnectRpcService::new(r).with_compression_policy(policy);
     let mut router = axum::Router::new().route_service("/marco.v1.Graph/{*method}", svc.clone());
     if !admin && app.cfg.api_read_only {
         // connectrpc looks a procedure up by its exact path, so these two
@@ -144,7 +146,8 @@ pub async fn serve(app: Arc<App>, ui: Arc<ui::Ui>) -> Result<(SocketAddr, Socket
         .with_context(|| format!("bind --admin-listen {}", app.cfg.admin_listen))?;
     let (a1, a2) = (api.local_addr()?, admin.local_addr()?);
     let api_routes = || closing(&app, api_router(&app).merge(ui::docs_routes(ui.clone(), false)));
-    let r1 = api_routes().into_make_service_with_connect_info::<Peer>();
+    let fast = fast::Fast::new(app.clone());
+    let r1 = fast::MakeFast::new(fast.clone(), api_routes());
     let r2 = closing(&app, admin_router(&app, ui.clone())).into_make_service_with_connect_info::<Peer>();
     let from = &app.cfg.auth.proxy_protocol_from;
     let (api, admin) = (PeerListener::new(api, from.clone())?, PeerListener::new(admin, from.clone())?);
@@ -152,7 +155,7 @@ pub async fn serve(app: Arc<App>, ui: Arc<ui::Ui>) -> Result<(SocketAddr, Socket
     if let Some(addr) = &app.cfg.api_listen_extra {
         let l = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("bind --listen-extra {addr}"))?;
         let extra = PeerListener::new(l, from.clone())?;
-        let r = api_routes().into_make_service_with_connect_info::<Peer>();
+        let r = fast::MakeFast::new(fast.clone(), api_routes());
         d.spawn(axum::serve(extra, r).with_graceful_shutdown(d.stopped()));
     }
     d.spawn(axum::serve(api, r1).with_graceful_shutdown(d.stopped()));
