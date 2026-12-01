@@ -153,6 +153,86 @@ impl PeerListener {
     }
 }
 
+impl PeerListener {
+    /// The connections this listener takes, handed out in turn to `n`
+    /// listeners, one for each runtime that serves them. Once every one of
+    /// them is dropped, the socket closes.
+    pub fn split(mut self, n: usize) -> Vec<CoreListener> {
+        let (txs, out): (Vec<_>, Vec<_>) = (0..n.max(1))
+            .map(|_| {
+                let (tx, rx) = mpsc::channel(64);
+                (tx, CoreListener { rx, local: self.local })
+            })
+            .unzip();
+        tokio::spawn(async move {
+            let all_closed = futures::future::join_all(txs.iter().map(|t| t.closed()));
+            tokio::pin!(all_closed);
+            let mut next = 0;
+            loop {
+                let (s, peer) = tokio::select! {
+                    c = axum::serve::Listener::accept(&mut self) => c,
+                    _ = &mut all_closed => return,
+                };
+                // the runtime that takes it registers it with its own reactor
+                let Ok(c) = s.into_std().map(|s| (s, peer)) else { continue };
+                let mut c = Some(c);
+                // each in turn, passing over one that's behind (its queue full) or gone
+                for _ in 0..txs.len() {
+                    let Some(x) = c.take() else { break };
+                    let tx = &txs[next % txs.len()];
+                    next += 1;
+                    match tx.try_send(x) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(x) | mpsc::error::TrySendError::Closed(x)) => c = Some(x),
+                    }
+                }
+                // every queue full: the first to take one more gets it
+                if let Some(x) = c {
+                    let room = futures::future::select_ok(txs.iter().map(|t| Box::pin(t.reserve())));
+                    if let Ok((permit, _)) = room.await {
+                        permit.send(x);
+                    }
+                }
+            }
+        });
+        out
+    }
+}
+
+/// One runtime's share of a [`PeerListener`]'s connections
+/// ([`PeerListener::split`]).
+pub struct CoreListener {
+    rx: mpsc::Receiver<(std::net::TcpStream, Peer)>,
+    local: SocketAddr,
+}
+
+impl axum::serve::Listener for CoreListener {
+    type Io = TcpStream;
+    type Addr = Peer;
+
+    async fn accept(&mut self) -> (TcpStream, Peer) {
+        loop {
+            match self.rx.recv().await {
+                Some((s, peer)) => match TcpStream::from_std(s) {
+                    Ok(s) => return (s, peer),
+                    Err(_) => continue,
+                },
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Peer> {
+        Ok(Peer::from(self.local))
+    }
+}
+
+impl Connected<IncomingStream<'_, CoreListener>> for Peer {
+    fn connect_info(s: IncomingStream<'_, CoreListener>) -> Peer {
+        s.remote_addr().clone()
+    }
+}
+
 impl axum::serve::Listener for PeerListener {
     type Io = TcpStream;
     type Addr = Peer;
@@ -252,5 +332,45 @@ mod tests {
         let mut big = f;
         big[14..16].copy_from_slice(&5000u16.to_be_bytes());
         assert!(body_len(&big).is_err());
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    /// One thread that stops taking connections holds its queue's 64 and no
+    /// more: the others keep taking theirs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wedged_thread_leaves_the_rest_serving() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut parts = PeerListener::new(l, Vec::new()).unwrap().split(3);
+        let _wedged = parts.remove(0);
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for mut p in parts {
+            let taken = taken.clone();
+            tokio::spawn(async move {
+                let mut keep = Vec::new();
+                loop {
+                    let (s, _) = axum::serve::Listener::accept(&mut p).await;
+                    keep.push(s);
+                    taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+        let mut conns = Vec::new();
+        for _ in 0..400 {
+            conns.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let want = 400 - 64;
+        let all = async {
+            while taken.load(std::sync::atomic::Ordering::Relaxed) < want {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), all)
+            .await
+            .unwrap_or_else(|_| panic!("{} of {want} taken", taken.load(std::sync::atomic::Ordering::Relaxed)));
     }
 }

@@ -104,6 +104,10 @@ pub struct Config {
     /// Answers this big or bigger are compressed when the caller accepts it
     /// (`--compress-min-bytes`).
     pub compress_min_bytes: usize,
+    /// Threads, each with a single-threaded runtime, the API listeners'
+    /// connections are handed to in turn (`--api-threads`); 0 serves them on
+    /// the shared runtime.
+    pub api_threads: usize,
 }
 
 /// Distinct pages failing on the device within the storm window that take
@@ -147,6 +151,7 @@ impl Config {
             via_max_records: marco_core::graph::VIA_MAX_RECORDS,
             relationships: None,
             compress_min_bytes: COMPRESS_MIN_BYTES,
+            api_threads: 0,
         }
     }
 }

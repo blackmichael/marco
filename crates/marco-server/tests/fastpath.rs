@@ -149,6 +149,11 @@ fn open(relationships: &str) -> Env {
 
 /// `open`, answers of `compress_min` bytes and more compressed.
 fn open_with(relationships: &str, compress_min: usize) -> Env {
+    open_on(relationships, compress_min, 0)
+}
+
+/// `open_with`, the API served on `api_threads` threads of its own.
+fn open_on(relationships: &str, compress_min: usize, api_threads: usize) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let snap = dir.path().join("snap");
     let mut g = graph();
@@ -159,6 +164,7 @@ fn open_with(relationships: &str, compress_min: usize) -> Env {
     let app = App::open(Config {
         relationships: Some(relationships.into()),
         compress_min_bytes: compress_min,
+        api_threads,
         ..Config::new(snap)
     })
     .unwrap();
@@ -893,37 +899,53 @@ async fn fast_answers_are_counted() {
 /// Over a socket, HTTP/2 and HTTP/1.1: a run of answers on one connection,
 /// empty messages among them (a miss's Has), each as the router writes it.
 /// More than a connection's 200 streams: a stream the server never closes
-/// shows as refused ones.
+/// shows as refused ones. On the shared runtime and on `--api-threads`, which
+/// the drain stops like any listener.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_cross_a_socket() {
-    let env = open(RELATIONSHIPS);
-    let ui = Arc::new(marco_server::ui::Ui::load(None).unwrap());
-    let (api, _) = marco_server::serve(env.app.clone(), ui).await.unwrap();
-    let p = Paths::new(&env.app);
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
-    let h1 = reqwest::Client::builder().http1_only().build().unwrap();
-    for (i, c) in [h2, h1].iter().enumerate() {
-        for k in 0..300u32 {
-            // misses (an empty message) and hits, alternating
-            let to = if k % 2 == 0 { did(N + 3 + k) } else { did(1 + k) };
-            let call = Call::new(
-                "Has",
-                HasRequest { rel: "follow".into(), from: did(0), to, ..Default::default() }.encode_to_vec(),
-            );
-            for wire in [Wire::Connect, Wire::Grpc] {
-                let r = call.request(wire);
-                let mut req = c.post(format!("http://{api}{}", r.uri().path()));
-                for (k, v) in r.headers() {
-                    req = req.header(k, v);
+    for threads in [0, 3] {
+        let env = open_on(RELATIONSHIPS, 256, threads);
+        let app = env.app.clone();
+        let ui = Arc::new(marco_server::ui::Ui::load(None).unwrap());
+        let (api, _) = marco_server::serve(app.clone(), ui).await.unwrap();
+        let p = Paths::new(&app);
+        let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+        let h1 = reqwest::Client::builder().http1_only().build().unwrap();
+        for (i, c) in [h2, h1].iter().enumerate() {
+            for k in 0..300u32 {
+                // misses (an empty message) and hits, alternating
+                let to = if k % 2 == 0 { did(N + 3 + k) } else { did(1 + k) };
+                let call = Call::new(
+                    "Has",
+                    HasRequest { rel: "follow".into(), from: did(0), to, ..Default::default() }.encode_to_vec(),
+                );
+                for wire in [Wire::Connect, Wire::Grpc] {
+                    let r = call.request(wire);
+                    let mut req = c.post(format!("http://{api}{}", r.uri().path()));
+                    for (k, v) in r.headers() {
+                        req = req.header(k, v);
+                    }
+                    let body = r.into_body().collect().await.unwrap().to_bytes();
+                    let res = req
+                        .body(body)
+                        .send()
+                        .await
+                        .unwrap_or_else(|e| panic!("{threads} threads, client {i}, call {k}, {wire:?}: {e:?}"));
+                    assert_eq!(res.status(), StatusCode::OK);
+                    let got = res.bytes().await.unwrap();
+                    let want = collect(p.router.clone().oneshot(call.request(wire)).await.unwrap()).await;
+                    assert_eq!(got[..], want.body[..], "{threads} threads, client {i}, call {k}, {wire:?}");
                 }
-                let body = r.into_body().collect().await.unwrap().to_bytes();
-                let res =
-                    req.body(body).send().await.unwrap_or_else(|e| panic!("client {i}, call {k}, {wire:?}: {e:?}"));
-                assert_eq!(res.status(), StatusCode::OK);
-                let got = res.bytes().await.unwrap();
-                let want = collect(p.router.clone().oneshot(call.request(wire)).await.unwrap()).await;
-                assert_eq!(got[..], want.body[..], "client {i}, call {k}, {wire:?}");
             }
         }
+        assert!(app.drain.stop(std::time::Duration::from_secs(5)).await, "{threads} threads: stopped in time");
+        let refused = async {
+            while tokio::net::TcpStream::connect(api).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), refused)
+            .await
+            .unwrap_or_else(|_| panic!("{threads} threads: the listener still takes connections after the stop"));
     }
 }

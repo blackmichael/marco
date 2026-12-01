@@ -26,6 +26,8 @@ pub mod writer;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use std::future::IntoFuture;
+
 use anyhow::{Context, Result};
 use marco_proto::connect::marco::v1::{AdminExt, GraphExt};
 
@@ -133,6 +135,26 @@ pub fn runtime(threads: Option<usize>) -> std::io::Result<tokio::runtime::Runtim
         .build()
 }
 
+/// Serves `l`'s connections on a thread of its own with a single-threaded
+/// runtime (`--api-threads`): each connection's requests stay on the core
+/// that took it, with no work stealing between them. [`App::drain`] stops it
+/// with the rest.
+fn serve_on_thread(name: String, l: peer::CoreListener, r: fast::MakeFast, d: &marco_ops::drain::Drain) -> Result<()> {
+    let (done, finished) = tokio::sync::oneshot::channel::<()>();
+    d.spawn(async move {
+        let _ = finished.await;
+        Ok::<(), std::io::Error>(())
+    });
+    let stopped = d.stopped();
+    std::thread::Builder::new().name(name).spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("an API thread's runtime");
+        marco_core::read::mark_async_thread();
+        let _ = rt.block_on(axum::serve(l, r).with_graceful_shutdown(stopped).into_future());
+        drop(done);
+    })?;
+    Ok(())
+}
+
 /// Binds both listeners and serves them on the current runtime, until
 /// [`App::drain`] stops them.
 pub async fn serve(app: Arc<App>, ui: Arc<ui::Ui>) -> Result<(SocketAddr, SocketAddr)> {
@@ -152,13 +174,24 @@ pub async fn serve(app: Arc<App>, ui: Arc<ui::Ui>) -> Result<(SocketAddr, Socket
     let from = &app.cfg.auth.proxy_protocol_from;
     let (api, admin) = (PeerListener::new(api, from.clone())?, PeerListener::new(admin, from.clone())?);
     let d = &app.drain;
+    // threads named for their listener, as top and profiles show them
+    let serve_api = |name: &str, l: PeerListener, r: fast::MakeFast| -> Result<()> {
+        match app.cfg.api_threads {
+            0 => d.spawn(axum::serve(l, r).with_graceful_shutdown(d.stopped())),
+            n => {
+                for (i, l) in l.split(n).into_iter().enumerate() {
+                    serve_on_thread(format!("{name}-{i}"), l, r.clone(), d)?;
+                }
+            }
+        }
+        Ok(())
+    };
     if let Some(addr) = &app.cfg.api_listen_extra {
         let l = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("bind --listen-extra {addr}"))?;
         let extra = PeerListener::new(l, from.clone())?;
-        let r = fast::MakeFast::new(fast.clone(), api_routes());
-        d.spawn(axum::serve(extra, r).with_graceful_shutdown(d.stopped()));
+        serve_api("marco-extra", extra, fast::MakeFast::new(fast.clone(), api_routes()))?;
     }
-    d.spawn(axum::serve(api, r1).with_graceful_shutdown(d.stopped()));
+    serve_api("marco-api", api, r1)?;
     d.spawn(axum::serve(admin, r2).with_graceful_shutdown(d.stopped()));
     series::spawn(app);
     Ok((a1, a2))
