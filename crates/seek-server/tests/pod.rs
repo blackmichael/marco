@@ -295,6 +295,40 @@ async fn pod_against_marco() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_events_preserve_handles_without_trusting_folded_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pod(None, dir.path(), Duration::from_secs(1)).await;
+    ready(&p).await;
+    let t = now_us();
+    p.js.send(Ev::Identity { did: did(A), time_us: t, handle: None }).await.unwrap();
+    p.js.send(Ev::Profile { did: did(A), time_us: t + 1, name: Some("Aftermetadata".into()), deleted: false })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ask(p.addr, Protocol::Connect, "aftermetadata", OUT).await != vec![did(A)] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ask(p.addr, Protocol::Connect, "jo-a.bsky.social", OUT).await, vec![did(A)]);
+
+    // These handles have the same search key, but they are different identity claims.
+    p.js.send(Ev::Identity { did: did(F), time_us: t + 2, handle: Some("jo.example.com".into()) }).await.unwrap();
+    p.js.send(Ev::Profile { did: did(F), time_us: t + 3, name: Some("Afterhandlechange".into()), deleted: false })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ask(p.addr, Protocol::Connect, "afterhandlechange", OUT).await != vec![did(F)] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!ask(p.addr, Protocol::Connect, "jo-example.com", OUT).await.contains(&did(F)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drain_answers_then_refuses() {
     let (maddr, _mdir) = marco().await;
     let dir = tempfile::tempdir().unwrap();

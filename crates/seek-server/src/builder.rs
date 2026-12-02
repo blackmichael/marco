@@ -37,7 +37,7 @@ pub struct Actor {
     pub did: DidKey,
     /// The handle the DID claims (PLC, Jetstream), verified or not.
     pub handle: Option<Box<str>>,
-    /// When the claim was last verified both ways, 0 if it isn't.
+    /// Positive when verified, negative when rejected, 0 if unchecked (microseconds).
     pub verified_us: i64,
     pub name: Option<Box<str>>,
     pub profile: bool,
@@ -119,7 +119,7 @@ impl State {
         self.len() == 0
     }
 
-    /// One change from Jetstream. Returns the DID to verify, if its claim changed.
+    /// One change from Jetstream. Returns the DID whose identity needs verification.
     pub fn apply(&mut self, ev: &Ev) -> Option<String> {
         let t = ev.time_us();
         let out = match ev {
@@ -138,7 +138,10 @@ impl State {
             Ev::Identity { did, handle, .. } => {
                 let h = handle.as_deref().map(str::to_ascii_lowercase);
                 let a = self.get_mut(did);
-                if a.handle.as_deref() != h.as_deref() || a.verified_us == 0 {
+                if h.is_none() {
+                    // Key and PDS changes need not carry a new handle claim.
+                    Some(did.clone())
+                } else if a.handle.as_deref() != h.as_deref() || a.verified_us <= 0 {
                     a.handle = h.map(Into::into);
                     a.verified_us = 0;
                     Some(did.clone())
@@ -159,7 +162,10 @@ impl State {
                 a.handle = Some(h.as_str().into());
                 a.verified_us = now_us() as i64;
             }
-            Outcome::Invalid => a.verified_us = 0,
+            Outcome::Invalid => {
+                a.handle = None;
+                a.verified_us = -(now_us() as i64);
+            }
             Outcome::Unknown => {}
         }
     }
@@ -631,7 +637,7 @@ pub async fn run(
     cfg: Config,
     mut st: State,
     mut js: mpsc::Receiver<Ev>,
-    mut verified: mpsc::Receiver<(String, Outcome)>,
+    mut verified: mpsc::Receiver<crate::verify::Verification>,
     queue: Queue,
     published: Arc<Mutex<Published>>,
 ) -> Result<()> {
@@ -649,9 +655,17 @@ pub async fn run(
                     if let Ev::Gap { asked_us, first_us } = ev {
                         tracing::error!(asked_us, first_us, "Jetstream replay started past the state's cursor: changes between were missed");
                     }
-                    if let Some(d) = st.apply(&ev) { queue.push(&d); }
+                    if let Some(d) = st.apply(&ev) {
+                        if matches!(ev, Ev::Identity { handle: None, .. }) {
+                            queue.push_background(&d);
+                        } else {
+                            queue.push(&d);
+                        }
+                    }
                 }
-                Some((d, o)) = verified.recv() => st.verified(&d, &o),
+                Some(v) = verified.recv() => {
+                    if queue.accept(&v) { st.verified(&v.did, &v.outcome); }
+                }
                 _ = tokio::time::sleep_until(next) => break,
             }
         }
@@ -740,30 +754,12 @@ async fn cycle_once(
     }
     // handles to verify: the highest-ranked unverified claims first, then the oldest checks
     let t = Instant::now();
-    if queue.len() < cfg.verify_per_cycle {
+    let (foreground, excluded) = queue.recovery_snapshot();
+    if foreground < cfg.verify_per_cycle {
         let (rank, _) = ranks_for(st.actors.iter(), ranks.as_ref().map(|r| &r.0), st.actors.len());
         let recheck = now_us() as i64 - cfg.recheck.as_micros() as i64;
-        let indexed = |a: &Actor| cfg.set == IndexSet::All || a.profile;
-        // new claims first, then the highest ranked, then the oldest checks
-        let key = |i: usize| {
-            let a = &st.actors[i];
-            (a.verified_us != 0, std::cmp::Reverse(rank[i]), a.verified_us)
-        };
-        let mut todo: Vec<usize> = (0..st.actors.len())
-            .into_par_iter()
-            .filter(|&i| {
-                let a = &st.actors[i];
-                a.handle.is_some() && !a.hidden && indexed(a) && (a.verified_us == 0 || a.verified_us < recheck)
-            })
-            .collect();
-        let take = (cfg.verify_per_cycle - queue.len()).min(todo.len());
-        if take > 0 && todo.len() > take {
-            todo.select_nth_unstable_by_key(take - 1, |&i| key(i));
-            todo.truncate(take);
-        }
-        todo.sort_unstable_by_key(|&i| key(i));
-        for i in todo {
-            queue.push(&st.actors[i].did.to_did());
+        for i in verification_candidates(st, &rank, cfg.set, recheck, &excluded, cfg.verify_per_cycle - foreground) {
+            queue.schedule(&st.actors[i].did.to_did());
         }
     }
     STEP_SECONDS.with(&["verify"]).since(t);
@@ -776,6 +772,45 @@ async fn cycle_once(
         tracing::info!(bytes = n, actors = st.actors.len(), "state saved");
     }
     Ok((art_dir.join(&latest.key), latest))
+}
+
+fn verification_candidates(
+    st: &State,
+    rank: &[u16],
+    set: IndexSet,
+    recheck: i64,
+    excluded: &rustc_hash::FxHashSet<DidKey>,
+    limit: usize,
+) -> Vec<usize> {
+    // Unchecked claims, then prior checks, then discovery of a missing cached claim.
+    let key = |i: usize| {
+        let a = &st.actors[i];
+        let tier = if a.verified_us == 0 && a.handle.is_some() {
+            0
+        } else if a.verified_us != 0 {
+            1
+        } else {
+            2
+        };
+        (tier, std::cmp::Reverse(rank[i]), a.verified_us.unsigned_abs())
+    };
+    let mut todo: Vec<usize> = (0..st.actors.len())
+        .into_par_iter()
+        .filter(|&i| {
+            let a = &st.actors[i];
+            !a.hidden
+                && (set == IndexSet::All || a.profile)
+                && (a.verified_us == 0 || a.verified_us.unsigned_abs() < recheck as u64)
+                && !excluded.contains(&a.did)
+        })
+        .collect();
+    let take = limit.min(todo.len());
+    if todo.len() > take {
+        todo.select_nth_unstable_by_key(take, |&i| key(i));
+        todo.truncate(take);
+    }
+    todo.sort_unstable_by_key(|&i| key(i));
+    todo
 }
 
 /// One cycle and exit: the benchmark's builder step. Prints a JSON report of its steps.
@@ -944,6 +979,71 @@ mod tests {
         s.merge_added();
         assert_eq!(s.actors.len(), 4);
         assert!(s.actors.windows(2).all(|w| w[0].did < w[1].did));
+    }
+
+    #[test]
+    fn omitted_handles_preserve_verified_claims_until_refresh() {
+        let mut s = st();
+        let d = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        assert_eq!(s.apply(&Ev::Identity { did: d.into(), time_us: 120, handle: None }), Some(d.into()));
+        s.verified(d, &Outcome::Unknown);
+        let actor = s.get(d).unwrap();
+        assert_eq!(actor.handle.as_deref(), Some("bsky.app"));
+        assert_eq!(actor.verified_us, 1);
+        assert_eq!(s.cursor_us, 120);
+        s.verified(d, &Outcome::Valid("new.example".into()));
+        assert_eq!(s.get(d).unwrap().handle.as_deref(), Some("new.example"));
+        s.verified(d, &Outcome::Invalid);
+        let actor = s.get(d).unwrap();
+        assert!(actor.handle.is_none());
+        assert!(actor.verified_us < 0);
+        let rejected_us = actor.verified_us;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        s.save(&path).unwrap();
+        assert_eq!(State::load(&path).unwrap().get(d).unwrap().verified_us, rejected_us);
+    }
+
+    #[test]
+    fn unchecked_claims_precede_rejected_rechecks_with_a_limited_budget() {
+        let mut s = State::default();
+        for (did, checked) in [
+            ("did:web:new.example", 0),
+            ("did:web:rejected.example", -1),
+            ("did:web:unclaimed.example", 0),
+            ("did:web:verified.example", 1),
+        ] {
+            let actor = s.get_mut(did);
+            actor.profile = true;
+            actor.verified_us = checked;
+            actor.handle = (checked >= 0 && did != "did:web:unclaimed.example").then(|| "claimed.example".into());
+        }
+        s.merge_added();
+        let ranks = vec![1, u16::MAX, u16::MAX - 1, u16::MAX - 2];
+        for (limit, expected) in [
+            (1, vec!["did:web:new.example"]),
+            (3, vec!["did:web:new.example", "did:web:rejected.example", "did:web:verified.example"]),
+            (
+                4,
+                vec![
+                    "did:web:new.example",
+                    "did:web:rejected.example",
+                    "did:web:verified.example",
+                    "did:web:unclaimed.example",
+                ],
+            ),
+            (0, vec![]),
+        ] {
+            let selected: Vec<_> =
+                verification_candidates(&s, &ranks, IndexSet::Profiles, 100, &Default::default(), limit)
+                    .into_iter()
+                    .map(|i| s.actors[i].did.to_did())
+                    .collect();
+            assert_eq!(selected, expected);
+        }
+        let excluded = [key_of("did:web:new.example"), key_of("did:web:rejected.example")].into_iter().collect();
+        let selected = verification_candidates(&s, &ranks, IndexSet::Profiles, 100, &excluded, 1);
+        assert_eq!(s.actors[selected[0]].did.to_did(), "did:web:verified.example");
     }
 
     #[test]

@@ -328,7 +328,7 @@ async fn stop(drain: &Drain, (d, grace): (Duration, Duration)) {
     }
 }
 
-fn verifier(i: &Ingest) -> (Option<verify::Queue>, mpsc::Receiver<(String, verify::Outcome)>) {
+fn verifier(i: &Ingest) -> (Option<verify::Queue>, mpsc::Receiver<verify::Verification>) {
     let (tx, rx) = mpsc::channel(10_000);
     if i.no_verify {
         return (None, rx);

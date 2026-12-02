@@ -855,7 +855,7 @@ impl Pod {
         self: Arc<Pod>,
         mut art: mpsc::Receiver<(PathBuf, String)>,
         mut js: mpsc::Receiver<Ev>,
-        mut verified: mpsc::Receiver<(String, Outcome)>,
+        mut verified: mpsc::Receiver<crate::verify::Verification>,
         queue: Option<Queue>,
         jetstream_start: tokio::sync::oneshot::Sender<u64>,
     ) {
@@ -985,13 +985,20 @@ impl Pod {
                         Ev::Profile { did, name, .. } => Some(Change::Name(did, name)),
                         Ev::Account { did, active, .. } => Some(Change::Hidden(did, !active)),
                         Ev::Identity { did, handle, .. } => {
-                            let now = g.overlay.read().handle_key(&g.index, &did);
-                            let claimed = handle.as_deref().map(|h| seek_core::keys::cut(&seek_core::fold::fold(h)).as_bytes().to_vec());
-                            if now.is_some() && now == claimed {
-                                None
+                            if let Some(handle) = handle {
+                                let ov = g.overlay.read();
+                                let current = ov.id_of(&g.index, &key_of(&did))
+                                    .map_or(0, |id| ov.handle_hash(&g.index, id));
+                                drop(ov);
+                                if current != 0 && current == seek_core::index::handle_hash(&handle.to_ascii_lowercase()) {
+                                    None
+                                } else {
+                                    if let Some(q) = &queue { q.push(&did); }
+                                    (current != 0).then_some(Change::Handle(did, None))
+                                }
                             } else {
-                                if let Some(q) = &queue { q.push(&did); }
-                                now.is_some().then_some(Change::Handle(did, None))
+                                if let Some(q) = &queue { q.push_background(&did); }
+                                None
                             }
                         }
                     };
@@ -1015,9 +1022,11 @@ impl Pod {
                         self.set_state();
                     }
                 }
-                Some((did, o)) = verified.recv() => {
+                Some(v) = verified.recv() => {
+                    if !queue.as_ref().is_some_and(|q| q.accept(&v)) { continue; }
+                    let did = v.did.to_string();
                     let Some(g) = self.current() else { continue };
-                    let c = match o {
+                    let c = match v.outcome {
                         Outcome::Valid(h) => Change::Handle(did, Some(h)),
                         Outcome::Invalid => Change::Handle(did, None),
                         Outcome::Unknown => continue,

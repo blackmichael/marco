@@ -75,10 +75,20 @@ docker run -p 7310:7310 ghcr.io/jazware/seek \
 
 The bootstrap is JSON lines (zstd), one per DID:
 `{"did", "handle", "verified_us", "name", "profile"}`. `handle` is the DID's current claim,
-`verified_us` when that claim was last verified both ways (0 if never), `name` the profile's display
-name and `profile` whether it has a profile record. The builder verifies every unverified claim
-itself, newest first and then by rank. Only verified handles get handle keys, so an actor with an
-unverified claim is findable by its name until its handle checks out.
+`verified_us` is positive for a successful check, negative for a rejected claim, and 0 before the first check.
+Its magnitude is the check time in microseconds. `name` is the display name, and `profile` indicates a profile record.
+The builder verifies unchecked claims first, then checks older claims again by rank.
+Actors without a cached claim use the remaining verification budget after claims and rechecks.
+Only verified handles get handle keys. An actor remains findable by its name until its handle verifies.
+
+Identity events without a handle trigger a background refresh and preserve the cached verified handle.
+An explicit handle change removes the old handle immediately and takes priority over background refreshes.
+Transient lookup errors preserve the cached handle and retry after 30 seconds, with backoff capped at five minutes.
+After an HTTPS transport failure, a hostname lookup invalidates the handle only if DNS reports that the hostname does not exist.
+After six retries, the DID waits one hour before periodic recovery can schedule another check.
+A new identity event can start a check during this cooldown.
+New identity events invalidate older verification results.
+A transport error alone never expires a verified handle.
 
 An AppView calls `bsky.Service/SearchActorsTypeahead` on the pod. That's the reference AppView's
 dataplane method with the same package, messages and field numbers, over gRPC (HTTP/2) or Connect.
