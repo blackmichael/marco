@@ -174,6 +174,11 @@ struct Serve {
     /// connection's requests then use one core: give it at least as many connections as threads.
     #[arg(long, env = "MARCO_API_THREADS", default_value_t = 0)]
     api_threads: usize,
+    /// Serve the API listeners' HTTP/2 (h2c, prior knowledge) on marco's own connection loop:
+    /// the hot Graph reads answered in it, everything else handed to the router. HTTP/1 still
+    /// goes to hyper.
+    #[arg(long, env = "MARCO_H2C")]
+    h2c: bool,
     /// The most actors one EdgesAmong request takes.
     #[arg(long, env = "MARCO_EDGES_AMONG_MAX_ACTORS", default_value_t = marco_server::graph_svc::EDGES_AMONG_MAX)]
     edges_among_max_actors: usize,
@@ -250,6 +255,7 @@ fn flags(m: &ArgMatches, s: &Serve) -> Vec<FlagInfo> {
         ("edges_among_max_actors", s.edges_among_max_actors.to_string()),
         ("compress_min_bytes", s.compress_min_bytes.to_string()),
         ("api_threads", s.api_threads.to_string()),
+        ("h2c", s.h2c.to_string()),
         ("jetstream", s.jetstream.clone().unwrap_or_else(|| "—".into())),
         ("jetstream_v2", s.jetstream_v2.clone().unwrap_or_else(|| "—".into())),
         ("firehose", s.firehose.clone().unwrap_or_else(|| "—".into())),
@@ -426,6 +432,7 @@ fn main() -> Result<()> {
                 edges_among_max: s.edges_among_max_actors,
                 compress_min_bytes: s.compress_min_bytes,
                 api_threads: s.api_threads,
+                h2c: s.h2c,
                 memory_limit,
                 ..Config::new(s.snapshot.clone())
             };

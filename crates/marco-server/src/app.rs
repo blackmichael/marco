@@ -108,6 +108,9 @@ pub struct Config {
     /// connections are handed to in turn (`--api-threads`); 0 serves them on
     /// the shared runtime.
     pub api_threads: usize,
+    /// The API listeners' HTTP/2 on marco's own connection loop
+    /// ([`crate::h2c`]) instead of hyper's (`--h2c`).
+    pub h2c: bool,
 }
 
 /// Distinct pages failing on the device within the storm window that take
@@ -152,6 +155,7 @@ impl Config {
             relationships: None,
             compress_min_bytes: COMPRESS_MIN_BYTES,
             api_threads: 0,
+            h2c: false,
         }
     }
 }

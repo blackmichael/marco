@@ -30,7 +30,7 @@ use http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYP
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body::Frame;
 use http_body_util::BodyExt;
-use marco_core::read::{Hold, Source};
+use marco_core::read::{Hold, Misses, Source};
 use tower::{Layer, Service, ServiceExt};
 
 use self::answer::{Answer, HEAD};
@@ -54,7 +54,7 @@ pub enum Method8 {
 }
 
 impl Method8 {
-    fn of(path: &str) -> Option<Method8> {
+    pub fn of(path: &str) -> Option<Method8> {
         Some(match path.strip_prefix("/marco.v1.Graph/")? {
             "Has" => Method8::Has,
             "Relationships" => Method8::Relationships,
@@ -103,6 +103,10 @@ thread_local! {
 /// path a request took.
 pub fn served_here() -> u64 {
     SERVED.with(|c| c.get())
+}
+
+pub(crate) fn served() {
+    SERVED.with(|c| c.set(c.get() + 1));
 }
 
 pub struct Fast {
@@ -208,7 +212,7 @@ impl Fast {
     /// A fast answer on its way out: on HTTP/1 it closes the connection if
     /// the drain began while it was read, as the router's layer would.
     fn sent(&self, version: Version, mut res: Response<Body>) -> Response<Body> {
-        SERVED.with(|c| c.set(c.get() + 1));
+        served();
         if version < Version::HTTP_2 && self.app.drain.draining() {
             res.headers_mut().insert(http::header::CONNECTION, HeaderValue::from_static("close"));
         }
@@ -224,64 +228,11 @@ impl Fast {
         t: Instant,
         deadline: Option<Instant>,
     ) -> Option<Response<Body>> {
-        use self::answer as a;
-        let app = &self.app;
+        let (q, g) = self.prepare(m, msg)?;
         let rpc = self.rpcs[m as usize];
-        let g = app.graph();
-        macro_rules! go {
-            ($q:expr) => {{
-                let q = $q?;
-                Some(self.drive(q, g, rpc, wire, headers, t, deadline).await)
-            }};
-        }
-        match m {
-            Method8::Has => go!(a::Has::new(&g, msg)),
-            Method8::Relationships => go!(a::Relationships::new(app, &g, msg)),
-            Method8::BlockPairs => go!(a::BlockPairs::new(app, &g, msg)),
-            Method8::ListOut => go!(a::ListOut::new(&g, msg)),
-            Method8::ListIn => go!(a::ListIn::new(&g, msg)),
-            Method8::Counts => go!(a::Counts::new(&g, msg)),
-            Method8::Intersect => go!(a::Intersect::new(&g, msg)),
-            Method8::Filter => go!(a::Filter::new(app, &g, msg)),
-        }
-    }
-
-    /// Runs `q` as graph_svc::run does: a first pass on this worker over
-    /// `g`, the copy its names were resolved on, and passes on the miss pool
-    /// if it missed.
-    #[allow(clippy::too_many_arguments)]
-    async fn drive<Q: Answer>(
-        &self,
-        q: Q,
-        g: arc_swap::Guard<Arc<marco_core::Graph>>,
-        rpc: &'static Rpc,
-        wire: Wire,
-        headers: &HeaderMap,
-        t: Instant,
-        deadline: Option<Instant>,
-    ) -> Response<Body> {
-        let app = &self.app;
-        let first = app.engine.pass(&mut Hold::none().source(Source::Request), |cx| q.answer(&g, cx));
-        drop(g);
-        let (r, path) = match first {
-            Ok(r) => {
-                crate::graph_svc::observe(rpc.name, 0, 0);
-                (r, "fast")
-            }
-            Err(miss) => {
-                let q = Arc::new(q);
-                let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-                let f = move |g: &marco_core::Graph, cx: &marco_core::read::ReadCx<'_>| q.answer(g, cx);
-                let pool = crate::graph_svc::on_pool(app, remaining, rpc.name, false, Some(miss), f);
-                let r = match deadline {
-                    Some(d) => match tokio::time::timeout_at(d.into(), pool).await {
-                        Ok(r) => r,
-                        Err(_) => Err(ConnectError::deadline_exceeded("request timeout")),
-                    },
-                    None => pool.await,
-                };
-                (r.and_then(|r| r), "pool")
-            }
+        let (r, path) = match self.first(&*q, g, rpc) {
+            Ok(r) => (r, "fast"),
+            Err(miss) => (self.pool(q, miss, rpc, deadline).await, "pool"),
         };
         let res = match r {
             Ok(msg) => self.respond(wire, headers, msg),
@@ -291,13 +242,118 @@ impl Fast {
         if let Some(status) = crate::metrics::failed(&res) {
             rpc.error(status.as_str());
         }
-        res
+        Some(res)
+    }
+
+    pub fn app(&self) -> &Arc<App> {
+        &self.app
+    }
+
+    /// Method `m`'s handles.
+    pub fn rpc(&self, m: Method8) -> &'static Rpc {
+        self.rpcs[m as usize]
+    }
+
+    /// The query `msg` asks for, its names resolved on the published copy,
+    /// which comes back to run the first pass on; None for the router.
+    pub fn prepare(&self, m: Method8, msg: Bytes) -> Option<(Arc<dyn Answer>, Published)> {
+        use self::answer as a;
+        let app = &self.app;
+        let g = app.graph();
+        let q: Arc<dyn Answer> = match m {
+            Method8::Has => Arc::new(a::Has::new(&g, msg)?),
+            Method8::Relationships => Arc::new(a::Relationships::new(app, &g, msg)?),
+            Method8::BlockPairs => Arc::new(a::BlockPairs::new(app, &g, msg)?),
+            Method8::ListOut => Arc::new(a::ListOut::new(&g, msg)?),
+            Method8::ListIn => Arc::new(a::ListIn::new(&g, msg)?),
+            Method8::Counts => Arc::new(a::Counts::new(&g, msg)?),
+            Method8::Intersect => Arc::new(a::Intersect::new(&g, msg)?),
+            Method8::Filter => Arc::new(a::Filter::new(app, &g, msg)?),
+        };
+        Some((q, g))
+    }
+
+    /// `q`'s first pass on this worker, as graph_svc::run's: the answer, or
+    /// what it missed for [`Fast::pool`].
+    pub fn first(
+        &self,
+        q: &dyn Answer,
+        g: Published,
+        rpc: &'static Rpc,
+    ) -> Result<Result<Vec<u8>, ConnectError>, Misses> {
+        let r = self.app.engine.pass(&mut Hold::none().source(Source::Request), |cx| q.answer(&g, cx))?;
+        crate::graph_svc::observe(rpc.name, 0, 0);
+        Ok(r)
+    }
+
+    /// `q`'s passes on the miss pool after a first that missed, within the
+    /// request's deadline.
+    pub async fn pool(
+        &self,
+        q: Arc<dyn Answer>,
+        miss: Misses,
+        rpc: &'static Rpc,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<u8>, ConnectError> {
+        let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let f = move |g: &marco_core::Graph, cx: &marco_core::read::ReadCx<'_>| q.answer(g, cx);
+        let pool = crate::graph_svc::on_pool(&self.app, remaining, rpc.name, false, Some(miss), f);
+        let r = match deadline {
+            Some(d) => match tokio::time::timeout_at(d.into(), pool).await {
+                Ok(r) => r,
+                Err(_) => Err(ConnectError::deadline_exceeded("request timeout")),
+            },
+            None => pool.await,
+        };
+        r.and_then(|r| r)
+    }
+
+    /// Message `out` (after [`HEAD`] bytes) as the router sends it: Connect's
+    /// body, or gRPC's frame, compressed as it would compress it. `accept`
+    /// is the request's accept-encoding (gRPC: grpc-accept-encoding).
+    pub fn encode(&self, wire: Wire, accept: Option<&str>, mut out: Vec<u8>) -> Encoded {
+        let n = out.len() - HEAD;
+        let enc = self.compression.negotiate_encoding(accept, None);
+        match wire {
+            Wire::Connect => {
+                let msg = Bytes::from(out).slice(HEAD..);
+                match enc.filter(|_| n >= self.compress_min) {
+                    Some(e) => match self.compression.compress(e, &msg) {
+                        Ok(c) => Encoded { body: c, encoding: Some(e) },
+                        Err(_) => Encoded { body: msg, encoding: None },
+                    },
+                    None => Encoded { body: msg, encoding: None },
+                }
+            }
+            Wire::Grpc => {
+                let framed = enc.filter(|_| n >= self.compress_min).and_then(|e| {
+                    self.compression.compress(e, &out[HEAD..]).ok().map(|c| {
+                        let mut f = BytesMut::with_capacity(HEAD + c.len());
+                        f.extend_from_slice(&[1]);
+                        f.extend_from_slice(&(c.len() as u32).to_be_bytes());
+                        f.extend_from_slice(&c);
+                        f.freeze()
+                    })
+                });
+                let body = framed.unwrap_or_else(|| {
+                    out[0] = 0;
+                    out[1..HEAD].copy_from_slice(&(n as u32).to_be_bytes());
+                    Bytes::from(out)
+                });
+                // gRPC names the encoding it negotiated, compressed or not
+                Encoded { body, encoding: enc }
+            }
+        }
+    }
+
+    /// What the router advertises in (grpc-)accept-encoding.
+    pub fn accept_encoding(&self) -> &HeaderValue {
+        &self.accept
     }
 
     /// The response the router writes for message `out` (after [`HEAD`]
-    /// bytes), compressed as it would compress it.
-    fn respond(&self, wire: Wire, headers: &HeaderMap, mut out: Vec<u8>) -> Response<Body> {
-        let n = out.len() - HEAD;
+    /// bytes).
+    fn respond(&self, wire: Wire, headers: &HeaderMap, out: Vec<u8>) -> Response<Body> {
         let accept = |h: &HeaderName| headers.get(h).and_then(|v| v.to_str().ok());
         let mut res = Response::new(Body::empty());
         *res.status_mut() = StatusCode::OK;
@@ -305,50 +361,27 @@ impl Fast {
         let body = match wire {
             Wire::Connect => {
                 h.insert(CONTENT_TYPE, HeaderValue::from_static("application/proto"));
-                let msg = Bytes::from(out).slice(HEAD..);
-                let enc = self.compression.negotiate_encoding(accept(&ACCEPT_ENCODING), None);
-                let msg = match enc.filter(|_| n >= self.compress_min) {
-                    Some(e) => match self.compression.compress(e, &msg) {
-                        Ok(c) => {
-                            h.insert(CONTENT_ENCODING, HeaderValue::from_static(e));
-                            c
-                        }
-                        Err(_) => msg,
-                    },
-                    None => msg,
-                };
+                let e = self.encode(wire, accept(&ACCEPT_ENCODING), out);
+                if let Some(enc) = e.encoding {
+                    h.insert(CONTENT_ENCODING, HeaderValue::from_static(enc));
+                }
                 if !self.accept.is_empty() {
                     h.insert(ACCEPT_ENCODING, self.accept.clone());
                 }
-                Once { data: Some(msg), trailers: None }
+                Once { data: Some(e.body), trailers: None }
             }
             Wire::Grpc => {
                 h.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc+proto"));
-                let enc = self.compression.negotiate_encoding(accept(&GRPC_ACCEPT_ENCODING), None);
-                let framed = match enc.filter(|_| n >= self.compress_min) {
-                    Some(e) => self.compression.compress(e, &out[HEAD..]).ok().map(|c| {
-                        let mut f = BytesMut::with_capacity(HEAD + c.len());
-                        f.extend_from_slice(&[1]);
-                        f.extend_from_slice(&(c.len() as u32).to_be_bytes());
-                        f.extend_from_slice(&c);
-                        f.freeze()
-                    }),
-                    None => None,
-                };
-                let framed = framed.unwrap_or_else(|| {
-                    out[0] = 0;
-                    out[1..HEAD].copy_from_slice(&(n as u32).to_be_bytes());
-                    Bytes::from(out)
-                });
-                if let Some(e) = enc {
-                    h.insert(&GRPC_ENCODING, HeaderValue::from_static(e));
+                let e = self.encode(wire, accept(&GRPC_ACCEPT_ENCODING), out);
+                if let Some(enc) = e.encoding {
+                    h.insert(&GRPC_ENCODING, HeaderValue::from_static(enc));
                 }
                 if !self.accept.is_empty() {
                     h.insert(&GRPC_ACCEPT_ENCODING, self.accept.clone());
                 }
                 let mut trailers = HeaderMap::with_capacity(1);
                 trailers.insert(&GRPC_STATUS, HeaderValue::from_static("0"));
-                Once { data: Some(framed), trailers: Some(trailers) }
+                Once { data: Some(e.body), trailers: Some(trailers) }
             }
         };
         *res.body_mut() = Body::new(body);
@@ -356,9 +389,19 @@ impl Fast {
     }
 }
 
+/// The published copy of the graph a request's names were resolved on.
+pub type Published = arc_swap::Guard<Arc<marco_core::Graph>>;
+
+/// An answer's body as it goes out, and its encoding header: Connect's
+/// content-encoding when compressed, gRPC's grpc-encoding when negotiated.
+pub struct Encoded {
+    pub body: Bytes,
+    pub encoding: Option<&'static str>,
+}
+
 /// The request's deadline as the router reads it: `connect-timeout-ms`, or
 /// `grpc-timeout`'s digits and unit.
-fn timeout(h: &HeaderMap, wire: Wire) -> Option<Duration> {
+pub(crate) fn timeout(h: &HeaderMap, wire: Wire) -> Option<Duration> {
     let s = match wire {
         Wire::Connect => h.get("connect-timeout-ms"),
         Wire::Grpc => h.get("grpc-timeout"),
@@ -395,7 +438,7 @@ fn timeout(h: &HeaderMap, wire: Wire) -> Option<Duration> {
 }
 
 /// A gRPC request's one uncompressed message, or None for the router.
-fn unframe(body: &Bytes) -> Option<Bytes> {
+pub(crate) fn unframe(body: &Bytes) -> Option<Bytes> {
     let (head, rest) = body.split_at_checked(HEAD)?;
     let n = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
     (head[0] == 0 && n == rest.len()).then(|| body.slice(HEAD..))
@@ -585,6 +628,10 @@ pub struct MakeFast {
 impl MakeFast {
     pub fn new(fast: Arc<Fast>, router: axum::Router) -> MakeFast {
         MakeFast { router, fast }
+    }
+
+    pub fn parts(&self) -> (Arc<Fast>, axum::Router) {
+        (self.fast.clone(), self.router.clone())
     }
 }
 

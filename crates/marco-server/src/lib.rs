@@ -140,17 +140,26 @@ pub fn runtime(threads: Option<usize>) -> std::io::Result<tokio::runtime::Runtim
 /// runtime (`--api-threads`): each connection's requests stay on the core
 /// that took it, with no work stealing between them. [`App::drain`] stops it
 /// with the rest.
-fn serve_on_thread(name: String, l: peer::CoreListener, r: fast::MakeFast, d: &marco_ops::drain::Drain) -> Result<()> {
+fn serve_on_thread(
+    name: String,
+    l: peer::CoreListener,
+    r: fast::MakeFast,
+    d: &marco_ops::drain::Drain,
+    h2c: Option<h2c::conn::Limits>,
+) -> Result<()> {
     let (done, finished) = tokio::sync::oneshot::channel::<()>();
     d.spawn(async move {
         let _ = finished.await;
         Ok::<(), std::io::Error>(())
     });
-    let stopped = d.stopped();
+    let drain = d.clone();
     std::thread::Builder::new().name(name).spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("an API thread's runtime");
         marco_core::read::mark_async_thread();
-        let _ = rt.block_on(axum::serve(l, r).with_graceful_shutdown(stopped).into_future());
+        let _ = match h2c {
+            Some(lim) => rt.block_on(h2c::serve_listener(l, r, lim, drain)),
+            None => rt.block_on(axum::serve(l, r).with_graceful_shutdown(drain.stopped()).into_future()),
+        };
         drop(done);
     })?;
     Ok(())
@@ -177,11 +186,13 @@ pub async fn serve(app: Arc<App>, ui: Arc<ui::Ui>) -> Result<(SocketAddr, Socket
     let d = &app.drain;
     // threads named for their listener, as top and profiles show them
     let serve_api = |name: &str, l: PeerListener, r: fast::MakeFast| -> Result<()> {
-        match app.cfg.api_threads {
-            0 => d.spawn(axum::serve(l, r).with_graceful_shutdown(d.stopped())),
-            n => {
+        let h2c = app.cfg.h2c.then(h2c::conn::Limits::default);
+        match (app.cfg.api_threads, h2c) {
+            (0, None) => d.spawn(axum::serve(l, r).with_graceful_shutdown(d.stopped())),
+            (0, Some(lim)) => d.spawn(h2c::serve_listener(l, r, lim, d.clone())),
+            (n, h2c) => {
                 for (i, l) in l.split(n).into_iter().enumerate() {
-                    serve_on_thread(format!("{name}-{i}"), l, r.clone(), d)?;
+                    serve_on_thread(format!("{name}-{i}"), l, r.clone(), d, h2c)?;
                 }
             }
         }

@@ -884,8 +884,9 @@ async fn fast_answers_are_counted() {
     let res = p.fast.clone().oneshot(c.request(Wire::Grpc)).await.unwrap();
     collect(res).await;
     assert_eq!(fast::served_here(), before + 1);
-    assert_eq!(rpc.get_sample_count(), n + 1);
-    assert_eq!(pages.get_sample_count(), m + 1);
+    // other tests in this process count Counts too
+    assert!(rpc.get_sample_count() > n);
+    assert!(pages.get_sample_count() > m);
     let text = {
         let mut buf = Vec::new();
         prometheus::Encoder::encode(&prometheus::TextEncoder::new(), &prometheus::gather(), &mut buf).unwrap();

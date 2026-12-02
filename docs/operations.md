@@ -124,6 +124,7 @@ console's Settings page shows each one's value and where it came from.
 | `--edges-among-max-actors` | `MARCO_EDGES_AMONG_MAX_ACTORS` | 10000 | The most actors an `EdgesAmong` request takes ([Query API](query-api.md#edgesamong)). |
 | `--compress-min-bytes` | `MARCO_COMPRESS_MIN_BYTES` | 16384 | Answers this many bytes or more are compressed when the caller accepts gzip or zstd; smaller ones go as they are. Compressing a small answer costs more CPU than the rest of the read. |
 | `--api-threads` | `MARCO_API_THREADS` | 0 | Serve `--listen` and `--listen-extra` on this many threads, each with a single-threaded runtime that owns the connections handed to it in turn. A connection's requests then stay on one core, so callers need at least as many connections as threads. 0 serves them on the shared runtime. |
+| `--h2c` | `MARCO_H2C` | off | Serve the API listeners' HTTP/2 (prior knowledge, no TLS) on marco's own connection loop: the hot Graph reads (as the fast path takes them) answered in the loop itself, every other request handed to the router as hyper would. HTTP/1 connections still go to hyper. |
 | `--trace-ratio` | `MARCO_TRACE_RATIO` | 0 | The share of ops that get a span, 0 to 1. |
 | `--otlp URL` | `MARCO_OTLP` | | An OTLP/HTTP collector's base URL for spans. |
 | `--ui-dir` | `MARCO_UI_DIR` | the embedded build | A built console and docs (`ui/dist`) to serve instead of the ones built into the binary. |

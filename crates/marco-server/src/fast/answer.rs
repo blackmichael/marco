@@ -25,6 +25,11 @@ pub type Answered = R<Result<Vec<u8>, ConnectError>>;
 
 pub trait Answer: Send + Sync + 'static {
     fn answer(&self, g: &Graph, cx: &ReadCx<'_>) -> Answered;
+
+    /// The most items the answer may list.
+    fn list_len(&self) -> usize {
+        0
+    }
 }
 
 /// Bytes kept free before a response's message, for a gRPC frame's header.
@@ -651,6 +656,10 @@ impl Intersect {
 }
 
 impl Answer for Intersect {
+    fn list_len(&self) -> usize {
+        self.lim
+    }
+
     fn answer(&self, g: &Graph, cx: &ReadCx<'_>) -> Answered {
         let b = &self.b;
         let side = |&(rel, dir, s): &(RelId, Dir, Span)| {
