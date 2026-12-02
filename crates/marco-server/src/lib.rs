@@ -11,6 +11,7 @@ pub mod auth;
 pub mod export;
 pub mod fast;
 pub mod graph_svc;
+pub mod h2c;
 pub mod ingest;
 pub mod liststats;
 pub mod memory;

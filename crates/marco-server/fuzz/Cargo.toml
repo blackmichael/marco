@@ -1,0 +1,31 @@
+# cargo-fuzz targets for the h2c layer: `cargo +nightly fuzz run h2c_frame`
+# (and h2c_hpack) from crates/marco-server. Not a workspace member.
+[package]
+name = "marco-server-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+marco-server = { path = "..", default-features = false }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "h2c_frame"
+path = "fuzz_targets/h2c_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2c_hpack"
+path = "fuzz_targets/h2c_hpack.rs"
+test = false
+doc = false
+bench = false
